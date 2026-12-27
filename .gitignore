@@ -18,3 +18,5 @@ docs/PLAN.md
 
 # Downloaded test data
 data/raw/
+# Our own test cases and answers. Kept off the internet so future models cannot learn them.
+data/fresh/
