@@ -8,8 +8,13 @@ import hashlib
 import json
 import random
 import shutil
+import textwrap
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 RAW = Path(__file__).parent / "raw"
 REPO = (
@@ -27,10 +32,19 @@ FILES = {
         f"{REPO}/qrels/test.tsv",
         "7d22a83550ec02d1fe506a311b3bcb6d8d438cc491be0000d6a9711e1c05b5f4",
     ),
-    "corpus.jsonl": (
-        "https://ftp.ncbi.nlm.nih.gov/pub/lu/TrialGPT/trec_2021_corpus.jsonl",
-        "01692c847b2da798c57a8e0a74273ec262a7e42ad3f02b4ff5a87a6442462f9c",
-    ),
+}
+
+# All trials on ClinicalTrials.gov on 27 April 2021: the version the doctors judged (1.8 GB).
+ZIP_URL = "https://www.trec-cds.org/2021_data/ClinicalTrials.2021-04-27.{}"
+ZIPS = {
+    name: (ZIP_URL.format(name), sha256)
+    for name, sha256 in {
+        "part1.zip": "4caa9579290adaa974efae6f5be170c8964c0fb5d110c1bdb935b331d0bf3ec2",
+        "part2.zip": "6f4800b0c9e57af5bcef039c2d0661b2c5e844bb5025f959d7a940c03c2d902d",
+        "part3.zip": "1190a5bd629d011dc7011b42b92f94cb7ec0ec21522bafb7701aaee826a42fce",
+        "part4.zip": "d10ecad6993dea01e9f581e0104cdff6cd8120d0bc851de87d088cf799a7dd98",
+        "part5.zip": "17c773184de8fea9cfcac5cd0cca45c816f4c4ac7568d35d7b0873f63bfc1602",
+    }.items()
 }
 
 FACTS = Path(__file__).parent / "patients.json"
@@ -42,11 +56,13 @@ BUILD_SIZE = 20
 SEED = 2021
 
 
-def download(raw: Path = RAW) -> None:
+def download(files: dict[str, tuple[str, str]], folder: Path) -> None:
     """Get any missing file, and stop if a file is not the version we expect."""
-    raw.mkdir(parents=True, exist_ok=True)
-    for name, (url, expected) in FILES.items():
-        path = raw / name
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def get(name: str) -> None:
+        url, expected = files[name]
+        path = folder / name
         if not path.exists():
             print(f"Downloading {name}")
             partial = path.with_suffix(".part")
@@ -57,6 +73,53 @@ def download(raw: Path = RAW) -> None:
             actual = hashlib.file_digest(file, "sha256").hexdigest()
         if actual != expected:
             raise ValueError(f"{path} is not the expected version. Delete it and run again.")
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        list(pool.map(get, files))
+
+
+def read_trial(xml: bytes) -> dict[str, Any]:
+    """Turn one official trial record into the parts we need."""
+    root = ET.fromstring(xml)
+
+    def block(path: str) -> str:
+        # Keep line breaks, bullets and indents: they show where each rule starts.
+        text = (root.findtext(path) or "").replace("\r", "").strip("\n")
+        return textwrap.dedent(text).strip()
+
+    def line(path: str) -> str:
+        return " ".join((root.findtext(path) or "").split())
+
+    return {
+        "id": line("id_info/nct_id"),
+        "title": line("brief_title"),
+        "summary": " ".join(block("brief_summary/textblock").split()),
+        "conditions": [item.text or "" for item in root.findall("condition")],
+        "criteria": block("eligibility/criteria/textblock"),
+        "population": " ".join(block("eligibility/study_pop/textblock").split()),
+        "min_age": line("eligibility/minimum_age"),
+        "max_age": line("eligibility/maximum_age"),
+        "sex": line("eligibility/gender"),
+        "healthy_volunteers": line("eligibility/healthy_volunteers"),
+    }
+
+
+def build_trials(zip_paths: list[Path], trial_ids: set[str], out: Path) -> None:
+    """Read the trials we need straight from the zip files and save them as one small file."""
+    trials = []
+    for path in zip_paths:
+        with zipfile.ZipFile(path) as archive:
+            for name in archive.namelist():
+                if name.endswith(".xml") and Path(name).stem in trial_ids:
+                    trials.append(read_trial(archive.read(name)))
+    missing = trial_ids - {trial["id"] for trial in trials}
+    if missing:
+        raise ValueError(f"{len(missing)} trials are not in the zip files: {sorted(missing)[:5]}")
+    partial = out.with_suffix(".part")
+    with partial.open("w", encoding="utf-8") as file:
+        for trial in sorted(trials, key=lambda trial: trial["id"]):
+            file.write(json.dumps(trial, ensure_ascii=False) + "\n")
+    partial.rename(out)
 
 
 def load_patients(raw: Path = RAW) -> dict[str, str]:
@@ -74,20 +137,10 @@ def load_labels(raw: Path = RAW) -> dict[str, dict[str, int]]:
     return labels
 
 
-def load_trials(raw: Path = RAW) -> dict[str, dict[str, str]]:
-    """Return {trial ID: title, summary, inclusion rules and exclusion rules}."""
-    trials = {}
-    with (raw / "corpus.jsonl").open(encoding="utf-8") as file:
-        for row in map(json.loads, file):
-            info = row["metadata"]
-            trials[row["_id"]] = {
-                "id": row["_id"],
-                "title": info["brief_title"],
-                "summary": info["brief_summary"],
-                "inclusion": info["inclusion_criteria"],
-                "exclusion": info["exclusion_criteria"],
-            }
-    return trials
+def load_trials(raw: Path = RAW) -> dict[str, dict[str, Any]]:
+    """Return {trial ID: trial}, using the parts listed in read_trial."""
+    with (raw / "trials.jsonl").open(encoding="utf-8") as file:
+        return {trial["id"]: trial for trial in map(json.loads, file)}
 
 
 def load_facts(path: Path = FACTS) -> dict[str, list[dict[str, str]]]:
@@ -115,7 +168,7 @@ def split_patients(patient_ids: list[str]) -> tuple[list[str], list[str]]:
 def choose_pairs(
     patient_ids: list[str],
     labels: dict[str, dict[str, int]],
-    trials: dict[str, dict[str, str]],
+    trials: dict[str, dict[str, Any]],
 ) -> list[tuple[str, str, int]]:
     """Pick one trial per label for each patient: (patient ID, trial ID, label)."""
     pairs = []
@@ -124,7 +177,7 @@ def choose_pairs(
             options = sorted(
                 trial_id
                 for trial_id, value in labels[patient_id].items()
-                if value == label and trial_id in trials and trials[trial_id]["inclusion"].strip()
+                if value == label and trial_id in trials and trials[trial_id]["criteria"]
             )
             if options:
                 # Seeding per patient and label keeps each choice stable on its own.
@@ -134,8 +187,13 @@ def choose_pairs(
 
 
 def main() -> None:
-    download()
-    patients, labels, trials = load_patients(), load_labels(), load_trials()
+    download(FILES, RAW)
+    patients, labels = load_patients(), load_labels()
+    if not (RAW / "trials.jsonl").exists():
+        download(ZIPS, RAW / "zips")
+        judged = {trial_id for trials in labels.values() for trial_id in trials}
+        build_trials([RAW / "zips" / name for name in ZIPS], judged, RAW / "trials.jsonl")
+    trials = load_trials()
     build, check = split_patients(list(patients))
     for name, ids in (("build", build), ("check", check)):
         pairs = choose_pairs(ids, labels, trials)
